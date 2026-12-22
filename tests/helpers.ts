@@ -1,5 +1,6 @@
 import { vi } from "vitest";
 import { Imagine } from "../src/index.js";
+import { sleep } from "../src/poll.js";
 
 export interface Call {
   method: string;
@@ -8,12 +9,17 @@ export interface Call {
   body: unknown;
 }
 
-type Reply = { status?: number; body?: unknown; headers?: Record<string, string> } | Error;
+type Reply = { delayMs?: number; status?: number; body?: unknown; headers?: Record<string, string> } | Error;
 
-/** Replaces global fetch with a queue of replies and records every call. */
+/**
+ * Replaces global fetch with a queue of replies and records every call.
+ * As with a real fetch, a signal that has already aborted rejects the call before anything is sent, and
+ * one that aborts while a reply is delayed by `delayMs` rejects it then.
+ */
 export function mockFetch(...replies: Reply[]) {
   const calls: Call[] = [];
   const fn = vi.fn(async (input: string | URL | Request, init: RequestInit = {}) => {
+    if (init.signal?.aborted) throw init.signal.reason;
     const raw = init.body;
     calls.push({
       method: init.method ?? "GET",
@@ -24,6 +30,7 @@ export function mockFetch(...replies: Reply[]) {
     const reply = replies.shift();
     if (!reply) throw new Error(`Unexpected fetch: ${init.method ?? "GET"} ${String(input)}`);
     if (reply instanceof Error) throw reply;
+    if (reply.delayMs) await sleep(reply.delayMs, init.signal ?? undefined);
     const text = reply.body === undefined ? "" : typeof reply.body === "string" ? reply.body : JSON.stringify(reply.body);
     return new Response(text, { status: reply.status ?? 200, headers: reply.headers ?? {} });
   });

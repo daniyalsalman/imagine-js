@@ -4,6 +4,7 @@ import { client, fail, mockFetch, ok, stalledResponse } from "./helpers.js";
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   vi.useRealTimers();
 });
 
@@ -70,15 +71,141 @@ describe("image.generate and video.generate", () => {
     expect((error as GenerationFailedError).result).toEqual({ id: "g1", status: "failed" });
   });
 
-  it("throws PollTimeoutError after timeoutMs", async () => {
+  it("finds a video that is ready after the last regular check", async () => {
     vi.useFakeTimers();
-    mockFetch(
-      { status: 202, ...ok({ id: "g1", status: "pending" }) },
-      ...Array.from({ length: 5 }, () => ok({ id: "g1", status: "processing" })),
+    const { calls } = mockFetch(
+      { status: 202, ...ok({ id: "v1", status: "pending" }) },
+      { delayMs: 500, ...ok({ id: "v1", status: "processing" }) },
+      { delayMs: 500, ...ok({ id: "v1", status: "processing" }) },
+      { delayMs: 500, ...ok({ id: "v1", status: "completed" }) },
     );
-    const promise = client().image.generate({ model: "m", input: {} }, { timeoutMs: 7000 }).catch((e: unknown) => e);
-    await vi.runAllTimersAsync();
+    const settled = vi.fn();
+    const promise = client().video.generate({ model: "m", input: {} }, { timeoutMs: 10_000 }).catch((e: unknown) => e);
+    void promise.then(settled);
+    await vi.advanceTimersByTimeAsync(8999);
+    expect(calls).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls).toHaveLength(4);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(settled).toHaveBeenCalled();
+    expect(await promise).toMatchObject({ status: "completed" });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("still makes the last check when the one before it answers late", async () => {
+    vi.useFakeTimers();
+    const { calls } = mockFetch(
+      { status: 202, ...ok({ id: "v1", status: "pending" }) },
+      ok({ id: "v1", status: "processing" }),
+      { delayMs: 4500, ...ok({ id: "v1", status: "processing" }) },
+      { delayMs: 200, ...ok({ id: "v1", status: "completed" }) },
+    );
+    const settled = vi.fn();
+    const promise = client().video.generate({ model: "m", input: {} }, { timeoutMs: 10_000 }).catch((e: unknown) => e);
+    void promise.then(settled);
+    await vi.advanceTimersByTimeAsync(9750);
+    expect(settled).toHaveBeenCalled();
+    expect(await promise).toMatchObject({ status: "completed" });
+    expect(calls).toHaveLength(4);
+  });
+
+  it("throws PollTimeoutError once the last check before timeoutMs is not done", async () => {
+    vi.useFakeTimers();
+    const { calls } = mockFetch(
+      { status: 202, ...ok({ id: "v1", status: "pending" }) },
+      ...Array.from({ length: 5 }, () => ({ delayMs: 500, ...ok({ id: "v1", status: "processing" }) })),
+    );
+    const settled = vi.fn();
+    const promise = client().video.generate({ model: "m", input: {} }, { timeoutMs: 10_000 }).catch((e: unknown) => e);
+    void promise.then(settled);
+    await vi.advanceTimersByTimeAsync(9499);
+    expect(settled).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toHaveBeenCalled();
     expect(await promise).toBeInstanceOf(PollTimeoutError);
+    expect(calls).toHaveLength(4);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    ["stalls", { delayMs: 60_000 }],
+    ["gets a 429 with a long Retry-After", fail(429, 1, "slow down", { "Retry-After": "60" })],
+  ])("gives up at timeoutMs when the last check %s", async (_name, lastReply) => {
+    vi.useFakeTimers();
+    const { calls } = mockFetch(
+      { status: 202, ...ok({ id: "v1", status: "pending" }) },
+      ok({ id: "v1", status: "processing" }),
+      ok({ id: "v1", status: "processing" }),
+      lastReply,
+    );
+    const settled = vi.fn();
+    const promise = client({ maxRetries: 2 })
+      .video.generate({ model: "m", input: {} }, { timeoutMs: 10_000 })
+      .catch((e: unknown) => e);
+    void promise.then(settled);
+    await vi.advanceTimersByTimeAsync(9999);
+    expect(calls).toHaveLength(4);
+    expect(settled).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toHaveBeenCalled();
+    expect(await promise).toBeInstanceOf(PollTimeoutError);
+    expect(calls).toHaveLength(4);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("retries a 429 on the last check while there is time left", async () => {
+    vi.useFakeTimers();
+    const { calls } = mockFetch(
+      { status: 202, ...ok({ id: "v1", status: "pending" }) },
+      ok({ id: "v1", status: "processing" }),
+      ok({ id: "v1", status: "processing" }),
+      fail(429, 1, "slow down", { "Retry-After": "0.5" }),
+      ok({ id: "v1", status: "completed" }),
+    );
+    const settled = vi.fn();
+    const promise = client({ maxRetries: 2 })
+      .video.generate({ model: "m", input: {} }, { timeoutMs: 10_000 })
+      .catch((e: unknown) => e);
+    void promise.then(settled);
+    await vi.advanceTimersByTimeAsync(9999);
+    expect(settled).toHaveBeenCalled();
+    expect(await promise).toMatchObject({ status: "completed" });
+    expect(calls).toHaveLength(5);
+  });
+
+  it("makes the last check only once when a timer fires 1 ms early", async () => {
+    vi.useFakeTimers();
+    const { calls } = mockFetch(
+      { status: 202, ...ok({ id: "v1", status: "pending" }) },
+      ...Array.from({ length: 5 }, () => ok({ id: "v1", status: "processing" })),
+    );
+    // Each status check finds the clock 1 ms further behind the timers.
+    const now = Date.now.bind(Date);
+    vi.spyOn(Date, "now").mockImplementation(() => now() - Math.max(0, calls.length - 1));
+    const settled = vi.fn();
+    const promise = client().video.generate({ model: "m", input: {} }, { timeoutMs: 10_000 }).catch((e: unknown) => e);
+    void promise.then(settled);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(settled).toHaveBeenCalled();
+    expect(await promise).toBeInstanceOf(PollTimeoutError);
+    expect(calls).toHaveLength(4);
+  });
+
+  it("keeps a short pollIntervalMs going until one interval before timeoutMs", async () => {
+    vi.useFakeTimers();
+    const { calls } = mockFetch(
+      { status: 202, ...ok({ id: "g1", status: "pending" }) },
+      ...Array.from({ length: 20 }, () => ok({ id: "g1", status: "processing" })),
+    );
+    const settled = vi.fn();
+    const promise = client()
+      .image.generate({ model: "m", input: {} }, { pollIntervalMs: 100, timeoutMs: 1000 })
+      .catch((e: unknown) => e);
+    void promise.then(settled);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(settled).toHaveBeenCalled();
+    expect(await promise).toBeInstanceOf(PollTimeoutError);
+    expect(calls).toHaveLength(11);
   });
 
   it("gives up at timeoutMs when a status check stalls, and cancels that check", async () => {

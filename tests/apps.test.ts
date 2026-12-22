@@ -62,6 +62,24 @@ describe("apps", () => {
     expect(await promise).toBeInstanceOf(PollTimeoutError);
   });
 
+  it("finds a run that completes after the last regular check", async () => {
+    vi.useFakeTimers();
+    const { calls } = mockFetch(
+      { delayMs: 500, ...ok(pendingRun) },
+      { delayMs: 500, ...ok(pendingRun) },
+      { delayMs: 500, ...ok(completedRun) },
+    );
+    const settled = vi.fn();
+    const promise = client().apps.wait("t1", { timeoutMs: 10_000 }).catch((e: unknown) => e);
+    void promise.then(settled);
+    await vi.advanceTimersByTimeAsync(8999);
+    expect(calls).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(501);
+    expect(settled).toHaveBeenCalled();
+    expect(await promise).toMatchObject({ status: "completed" });
+    expect(calls).toHaveLength(3);
+  });
+
   it("lists public Apps, or yours with scope mine", async () => {
     const { calls } = mockFetch(ok([app]));
     await expect(client().apps.list({ scope: "mine" })).resolves.toMatchObject({ data: [app] });

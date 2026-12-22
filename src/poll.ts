@@ -16,11 +16,16 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+/** Time kept back for the last status check, so its answer can arrive before the deadline. */
+const LAST_CHECK_MS = 1000;
+
 /**
  * Calls `check` until `isDone` returns true, sleeping `intervalMs` between calls.
  * `check` may throw `Retry` to be called again after the interval (for statuses that briefly error).
  * It must pass the signal it is given to its request: the signal aborts at the deadline, so a status
  * check that stalls or waits to be retried cannot outlast `timeoutMs`.
+ * For the same reason the last sleep is cut short: the last check starts `LAST_CHECK_MS` before the
+ * deadline (or `intervalMs`, if that is shorter), because one started at the deadline would be aborted.
  */
 export async function poll<T>(
   check: (signal: AbortSignal) => Promise<T>,
@@ -30,7 +35,11 @@ export async function poll<T>(
   const timedOut = () =>
     new PollTimeoutError(`${options.what} did not finish within ${Math.round(options.timeoutMs / 1000)} s`);
   const deadline = Date.now() + options.timeoutMs;
+  const lastCheckMs = Math.min(LAST_CHECK_MS, options.intervalMs);
   const limit = linkSignal(options.timeoutMs, options.signal);
+  // Remembered rather than read off the clock again: a timer can fire 1 ms early, which would look like
+  // time for one more check.
+  let isLastCheck = options.timeoutMs <= lastCheckMs;
   try {
     for (;;) {
       let value: T | typeof Retry;
@@ -42,8 +51,11 @@ export async function poll<T>(
         value = Retry;
       }
       if (value !== Retry && isDone(value)) return value;
-      if (Date.now() + options.intervalMs > deadline) throw timedOut();
-      await sleep(options.intervalMs, options.signal);
+      if (isLastCheck) throw timedOut();
+      // Already past 0 when this check was slow to answer: the last one then starts straight away.
+      const untilLastCheck = Math.max(0, deadline - lastCheckMs - Date.now());
+      isLastCheck = untilLastCheck <= options.intervalMs;
+      await sleep(Math.min(options.intervalMs, untilLastCheck), options.signal);
     }
   } finally {
     limit.done();

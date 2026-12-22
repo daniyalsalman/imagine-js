@@ -140,6 +140,28 @@ describe("files.upload", () => {
     expect(await promise).toBeInstanceOf(PollTimeoutError);
   });
 
+  it("finds a file that finishes after the last regular check", async () => {
+    vi.useFakeTimers();
+    const { calls } = mockFetch(
+      created,
+      { status: 200 },
+      { delayMs: 500, ...pending },
+      { delayMs: 500, ...pending },
+      { delayMs: 500, ...finished },
+    );
+    const settled = vi.fn();
+    const promise = client()
+      .files.upload(new Uint8Array([1]), { contentType: "image/png", timeoutMs: 4000 })
+      .catch((e: unknown) => e);
+    void promise.then(settled);
+    await vi.advanceTimersByTimeAsync(2999);
+    expect(calls).toHaveLength(4);
+    await vi.advanceTimersByTimeAsync(550);
+    expect(settled).toHaveBeenCalled();
+    expect(await promise).toMatchObject({ status: "finished" });
+    expect(calls).toHaveLength(5);
+  });
+
   it("keeps polling through a brief 500 from the status endpoint", async () => {
     vi.useFakeTimers();
     mockFetch(created, { status: 200 }, fail(500, 1, "processing"), finished);
